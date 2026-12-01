@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jdll-roi"
+version = "0.2.0"
+description = "Read indexed JDLL region annotations as pixel runs and label patches"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+dependencies = [
+  "numpy",
+  "numba>=0.60; platform_system != 'Darwin' or platform_machine != 'x86_64'",
+  "numba>=0.60,<0.63; platform_system == 'Darwin' and platform_machine == 'x86_64'",
+  "scipy",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
