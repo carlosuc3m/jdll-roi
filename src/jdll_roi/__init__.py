@@ -11,6 +11,7 @@ from pathlib import Path
 
 import numpy as np
 from numba import njit
+from .storage import job_lease
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +40,60 @@ class MaskAnalysis:
 
 
 @njit(cache=True)
+def _row_slice(offsets, index, row, x):
+    lo, end = offsets[row], offsets[row + 1]
+    hi = end
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if index[mid, 1] <= x:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo, end
+
+
+@njit(cache=True)
+def _local_run_ids(runs, offsets, index, height, bounds):
+    (z0, z1), (y0, y1), (x0, x1) = bounds
+    ids = []
+    for z in range(z0, z1):
+        for y in range(y0, y1):
+            lo, end = _row_slice(offsets, index, z * height + y, x0)
+            for pos in range(lo, end):
+                run_id = index[pos, 0]
+                if runs[run_id, 2] >= x1:
+                    break
+                if runs[run_id, 3] > x0:
+                    ids.append(run_id)
+    return np.asarray(ids, dtype=np.int64)
+
+
+@njit(cache=True)
+def _sample_counts(runs, offsets, index, height, zs, ys, xs, labels):
+    # Each row is visited in increasing X. Overlapping spans painted with the
+    # same label count once, while different object IDs retain both memberships.
+    counts = {np.int64(0): np.int64(0)}
+    for z in zs:
+        for y in ys:
+            rightmost = {np.int64(0): np.int64(0)}
+            lo, end = _row_slice(offsets, index, z * height + y, xs[0])
+            for pos in range(lo, end):
+                run = runs[index[pos, 0]]
+                if run[2] > xs[-1]:
+                    break
+                label = np.int64(labels[run[4]])
+                if label == 0:
+                    continue
+                a = max(np.searchsorted(xs, run[2]), rightmost.get(label, 0))
+                b = np.searchsorted(xs, run[3])
+                if a < b:
+                    counts[label] = counts.get(label, 0) + b - a
+                    rightmost[label] = b
+    del counts[0]
+    return counts
+
+
+@njit(cache=True)
 def _paint(runs, offsets, index, lookup, height, starts, sizes, only):
     z0, y0, x0 = starts
     d, h, w = sizes
@@ -46,14 +101,7 @@ def _paint(runs, offsets, index, lookup, height, starts, sizes, only):
     for z in range(d):
         for y in range(h):
             row = (z + z0) * height + y + y0
-            lo, end = offsets[row], offsets[row + 1]
-            hi = end
-            while lo < hi:
-                mid = (lo + hi) // 2
-                if index[mid, 1] <= x0:
-                    lo = mid + 1
-                else:
-                    hi = mid
+            lo, end = _row_slice(offsets, index, row, x0)
             for pos in range(lo, end):
                 run = runs[index[pos, 0]]
                 if run[2] >= x0 + w:
@@ -87,14 +135,7 @@ def _memberships(runs, offsets, index, ys, xs, positions):
     ids, pixels = [], []
     for p in positions:
         y, x = ys[p], xs[p]
-        lo, end = offsets[y], offsets[y + 1]
-        hi = end
-        while lo < hi:
-            mid = (lo + hi) // 2
-            if index[mid, 1] <= x:
-                lo = mid + 1
-            else:
-                hi = mid
+        lo, end = _row_slice(offsets, index, y, x)
         for i in range(lo, end):
             run = runs[index[i, 0]]
             if run[2] > x:
@@ -106,12 +147,22 @@ def _memberships(runs, offsets, index, ys, xs, positions):
 
 
 def indexed(path):
-    return Path(path).suffix.lower() == ".jroi"
+    return Path(path).suffix.lower() in {".jroi", ".jref"}
 
 
 @lru_cache(maxsize=24)
 def open_index(path):
-    return RoiIndex(Path(path))
+    path = Path(path)
+    lease = job_lease(path.parent)
+    if path.suffix.lower() == ".jref":
+        if lease is None:
+            raise ValueError(f"Missing annotation cache lease: {path}")
+        index = RoiIndex.from_buffer(lease.buffers[path.name])
+        index.path = path
+    else:
+        index = RoiIndex(path)
+    index._lease = lease
+    return index
 
 
 def annotation_source(path):
@@ -120,13 +171,33 @@ def annotation_source(path):
 
 class RoiIndex:
     def __init__(self, path):
-        self.path = path
+        self.path = path = Path(path)
         with path.open("rb") as stream:
             if stream.read(8) != b"JDROI001":
                 raise ValueError(f"Invalid annotation index: {path}")
             (length,) = struct.unpack(">I", stream.read(4))
             header = json.loads(stream.read(length))
             offset = stream.tell()
+        self._load(header, offset, path.stat().st_size, lambda shape, start:
+                   np.memmap(path, mode="r", offset=start, shape=shape, dtype="<i4"))
+
+    @classmethod
+    def from_buffer(cls, buffer):
+        """Read the Java writer's layout directly from a resident byte buffer."""
+        data = memoryview(buffer).cast("B").toreadonly()
+        if len(data) < 12 or data[:8] != b"JDROI001":
+            raise ValueError("Invalid resident ROI index")
+        offset = 12 + struct.unpack_from(">I", data, 8)[0]
+        if offset > len(data):
+            raise ValueError("Incomplete resident ROI index header")
+        obj = cls.__new__(cls)
+        obj.path = None
+        header = json.loads(data[12:offset].tobytes())
+        obj._load(header, offset, len(data), lambda shape, start:
+                  np.ndarray(shape, dtype="<i4", buffer=data, offset=start))
+        return obj
+
+    def _load(self, header, offset, length, read_table):
         self.source = Path(header["source"])
         self.objects = header["objects"]
         self.shape = tuple(header["shape"])
@@ -138,18 +209,16 @@ class RoiIndex:
         def table(shape):
             nonlocal offset
             size = math.prod(shape)
-            data = (
-                np.memmap(path, mode="r", offset=offset, shape=shape, dtype="<i4")
-                if size
-                else np.empty(shape, np.int32)
-            )
+            if offset + 4 * size > length:
+                raise ValueError(f"Incomplete annotation index for {self.source}")
+            data = read_table(shape, offset) if size else np.empty(shape, np.int32)
             offset += 4 * size
             return data
 
         self.runs = table((count, 5))
         self.rows = table((math.prod(self.shape3[:2]) + 1,))
         self.index = table((count, 2))
-        if offset != path.stat().st_size or self.rows[-1] != count:
+        if offset != length or self.rows[-1] != count:
             raise ValueError(f"Incomplete annotation index for {self.source}")
 
     def check_exclusive(self, lookup=None):
@@ -236,6 +305,25 @@ class RoiIndex:
                     return True
         return False
 
+    def window_counts(self, sample_axes, lookup=None):
+        """Count each label on the reader's actual nearest-neighbor sampling grid.
+
+        Axes are monotone native YX/ZYX source indices, one per output position.
+        Repeats contribute multiple pixels. Out-of-source samples are padding.
+        """
+        axes = []
+        for size, axis in zip(self.shape, sample_axes, strict=True):
+            indices = np.asarray(axis)
+            if indices.ndim != 1 or indices.dtype.kind not in "iu" or np.any(indices[1:] < indices[:-1]):
+                raise ValueError("Expected increasing integer source coordinates")
+            axes.append(indices[(indices >= 0) & (indices < size)].astype(np.int64, copy=False))
+        if any(len(axis) == 0 for axis in axes):
+            return {}
+        if len(axes) == 2:
+            axes.insert(0, np.zeros(1, np.int64))
+        values = self.default if lookup is None else lookup
+        return dict(_sample_counts(self.runs, self.rows, self.index, self.shape3[1], *axes, values))
+
     def patch_memberships(self, coordinates, valid, region=()):
         """Object -> flat patch positions, retaining multiple memberships at the same pixel."""
         (y0, y1), (x0, x1) = region or tuple((0, n) for n in self.shape)
@@ -265,6 +353,10 @@ class RoiIndex:
         size = tuple(b - a for a, b in bounds)
         (z0, z1), (y0, y1), (x0, x1) = ((0, 1),) + bounds if len(bounds) == 2 else bounds
         r = self.runs
+        if region:
+            lo = max(0, z0), max(0, y0), max(0, x0)
+            hi = min(self.shape3[0], z1), min(self.shape3[1], y1), min(self.shape3[2], x1)
+            r = r[_local_run_ids(r, self.rows, self.index, self.shape3[1], tuple(zip(lo, hi)))]
         values = self.default if lookup is None else lookup
         z, y = r[:, 0], r[:, 1]
         x, end = np.maximum(r[:, 2], x0), np.minimum(r[:, 3], x1)

@@ -3,7 +3,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from jdll_roi import open_index
+from jdll_roi import RoiIndex, open_index
 
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -39,3 +39,23 @@ def test_3d_reads_one_patch_and_counts_one_volume():
     assert len(stats.objects) == 1
     assert stats.objects[1].count == np.count_nonzero(a[selection])
     np.testing.assert_array_equal(np.sort(stats.foreground_indices), np.flatnonzero(a[selection]))
+
+
+@pytest.mark.parametrize("filename", ["nested.jroi", "volume.jroi"])
+def test_window_counts_on_actual_sample_grid(filename):
+    path = FIXTURES / filename
+    disk = open_index(path)
+    resident = RoiIndex.from_buffer(path.read_bytes())
+    values = np.ones_like(disk.default)
+    values[0] = 0
+    dense = disk.read(lookup=values)
+    rng = np.random.default_rng(128)
+    for _ in range(32):
+        axes = [np.sort(rng.integers(-4, n + 4, size=rng.integers(1, n + 10))) for n in disk.shape]
+        real = [a[(a >= 0) & (a < n)] for a, n in zip(axes, disk.shape)]
+        count = np.count_nonzero(dense[np.ix_(*real)])
+        expected = {1: count} if count else {}
+        assert disk.window_counts(axes, values) == resident.window_counts(axes, values) == expected
+        for obj in disk.default[1:]:
+            mask = disk.read(only=obj)
+            assert resident.window_counts(axes).get(obj, 0) == np.count_nonzero(mask[np.ix_(*real)])
